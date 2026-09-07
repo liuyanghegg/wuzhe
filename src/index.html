@@ -464,14 +464,14 @@
     <!-- 识别结果 -->
     <div class="result-card" id="resultCard">
         <div class="result-label">当前选中</div>
-        <div class="result-code" id="resultCode">--- ------</div>
-        <a id="jumpLink" class="jump-btn" href="#" target="_blank">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                <line x1="7" y1="17" x2="17" y2="7"/>
-                <polyline points="7 7 17 7 17 17"/>
-            </svg>
-            跳转拼多多
-        </a>
+<div class="result-code" id="resultCode">--- ------</div>
+                        <a id="jumpLink" class="jump-btn" href="#" target="_blank">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                                <line x1="7" y1="17" x2="17" y2="7"/>
+                                <polyline points="7 7 17 7 17 17"/>
+                            </svg>
+                            跳转拼多多
+                        </a>
     </div>
 
     <!-- 错误 -->
@@ -691,14 +691,14 @@
         const t = new Date(ts);
         const timeStr = `${t.getMonth()+1}/${t.getDate()} ${String(t.getHours()).padStart(2,'0')}:${String(t.getMinutes()).padStart(2,'0')}`;
         const num = item.number;
-        const shown = used ? num : num.slice(0,3) + ' ** ' + num.slice(5);
-        let actions;
-        if (used) {
-            actions = `<div class="used-tag">${I.x} 已使用</div>`;
-        } else {
-            const url = `pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=${num}`;
-            actions = `<a class="btn-jump" href="${url}">${I.arrow}跳转</a><button class="btn-used" onclick="markUsed('${num}')">已用</button>`;
-        }
+const shown = used ? num : num.slice(0,3) + ' ** ' + num.slice(6);
+            let actions;
+            if (used) {
+                actions = `<div class="used-tag">${I.x} 已使用</div>`;
+            } else {
+                const url = `pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=${num}`;
+                actions = `<a class="btn-jump" href="${url}">${I.arrow}跳转</a><button class="btn-used" onclick="markUsed('${num}')">已用</button>`;
+            }
         li.innerHTML = `<div class="code-item-info"><div class="code-item-num">${shown}</div><div class="code-item-time">${timeStr}</div></div><div class="code-item-actions">${actions}</div>`;
         return li;
     }

@@ -216,7 +216,7 @@ function releaseOcrSlot() {
 }
 
 function isInviteCode(code) {
-    return /^\d{8}$/.test(String(code || ''));
+    return /^\d{9,11}$/.test(String(code || ''));
 }
 
 function normalizeCodeRecord(item) {
@@ -808,20 +808,22 @@ app.post('/api/ocr', limitOcrRequests, handleImageUpload, async (req, res) => {
         // 提取数字：去空格后提取所有数字
         const allDigits = text.replace(/\s/g, '').replace(/\D/g, '');
         
-        // 找出连续8位数字
+        // 找出连续9-11位数字
         const codes = [];
         const seenCodes = new Set();
-        if (allDigits.length >= 8) {
-            for (let i = 0; i <= allDigits.length - 8; i++) {
-                const candidate = allDigits.substring(i, i + 8);
-                if (isInviteCode(candidate) && !seenCodes.has(candidate)) {
-                    seenCodes.add(candidate);
-                    codes.push(candidate);
+        if (allDigits.length >= 9) {
+            for (let len = 9; len <= 11; len++) {
+                for (let i = 0; i <= allDigits.length - len; i++) {
+                    const candidate = allDigits.substring(i, i + len);
+                    if (isInviteCode(candidate) && !seenCodes.has(candidate)) {
+                        seenCodes.add(candidate);
+                        codes.push(candidate);
+                    }
                 }
             }
         }
         
-        // 只有识别到8位连续数字才保存
+        // 只有识别到9-11位连续数字才保存
         if (codes.length > 0) {
             const code = codes[0];
 
