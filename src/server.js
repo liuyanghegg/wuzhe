@@ -278,6 +278,15 @@ async function cleanupExpiredCodes() {
         if (error) {
             throw new Error(`Supabase 清理过期邀请码失败: ${error.message}`);
         }
+
+        // 同步清理本地过期数据
+        if (fs.existsSync(DATA_FILE)) {
+            const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+            const todayData = data.filter(item => item.date === today);
+            if (todayData.length !== data.length) {
+                fs.writeFileSync(DATA_FILE, JSON.stringify(todayData, null, 2));
+            }
+        }
     } else if (fs.existsSync(DATA_FILE)) {
         const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
         const todayData = data.filter(item => item.date === today);
@@ -330,7 +339,7 @@ function scheduleNextCleanup() {
     }, delay);
 }
 
-// 加载数据（返回今天的所有数据，区分已使用和未使用）
+// 加载数据（优先本地，本地为空时从远程获取）
 async function loadData() {
     await ensureDailyCleanup();
 
@@ -339,62 +348,71 @@ async function loadData() {
     if (dataCache && (now - dataCacheTime) < CACHE_TTL) {
         return dataCache;
     }
-    
+
     const today = getToday();
-    
+
+    // 优先从本地文件加载
+    if (fs.existsSync(DATA_FILE)) {
+        const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+        const todayData = dedupeCodeRecords(data.filter(item => item.date === today));
+        if (todayData.length > 0) {
+            dataCache = todayData;
+            dataCacheTime = now;
+            console.log(`📊 从本地加载 ${todayData.length} 条今日邀请码`);
+            return todayData;
+        }
+    }
+
+    // 本地无数据，尝试从 Supabase 获取
     if (supabase) {
         // 使用分页查询获取所有数据（绕过 Supabase 默认 1000 条限制）
         const allData = [];
         let page = 0;
         const pageSize = 1000;
-        
+
         while (true) {
             const { data, error } = await supabase
                 .from('invite_codes')
                 .select('*')
                 .eq('date', today)
                 .range(page * pageSize, (page + 1) * pageSize - 1);
-            
+
             if (error) {
                 console.error('Supabase 查询错误:', error);
-                return [];
+                break;
             }
-            
+
             if (!data || data.length === 0) {
                 break;
             }
-            
+
             allData.push(...data);
-            
+
             // 如果返回数据少于页大小，说明已经获取完所有数据
             if (data.length < pageSize) {
                 break;
             }
-            
+
             page++;
         }
-        
+
         // 转换数据格式，并按邀请码去重
         const todayData = dedupeCodeRecords(allData.map(mapDbRecord));
-        
+
+        // 保存到本地缓存
+        if (todayData.length > 0) {
+            fs.writeFileSync(DATA_FILE, JSON.stringify(todayData, null, 2));
+        }
+
         dataCache = todayData;
         dataCacheTime = now;
-        console.log(`📊 已加载 ${todayData.length} 条今日邀请码`);
+        console.log(`📊 从 Supabase 加载 ${todayData.length} 条今日邀请码，已保存到本地`);
         return todayData;
-    } else {
-        // 本地文件存储
-        if (fs.existsSync(DATA_FILE)) {
-            const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-            // 只保留今天的数据，并按邀请码去重
-            const todayData = dedupeCodeRecords(data.filter(item => item.date === today));
-            dataCache = todayData;
-            dataCacheTime = now;
-            return todayData;
-        }
-        dataCache = [];
-        dataCacheTime = now;
-        return [];
     }
+
+    dataCache = [];
+    dataCacheTime = now;
+    return [];
 }
 
 function buildDashboardData(allCodes) {
@@ -425,65 +443,19 @@ function buildDashboardData(allCodes) {
     };
 }
 
-function throwIfSupabaseError(result, label) {
-    if (result.error) {
-        throw new Error(`${label}: ${result.error.message}`);
-    }
-}
-
-async function loadDashboardData() {
-    await ensureDailyCleanup();
-
-    if (!supabase) {
-        return buildDashboardData(await loadData());
-    }
-
-    const today = getToday();
-    const fields = 'id, code, date, used, used_at, created_at';
-    const [
-        unusedCountResult,
-        usedCountResult,
-        newestUnusedResult,
-        oldestUnusedResult,
-        usedResult
-    ] = await Promise.all([
-        supabase.from('invite_codes').select('id', { count: 'exact', head: true }).eq('date', today).eq('used', false),
-        supabase.from('invite_codes').select('id', { count: 'exact', head: true }).eq('date', today).eq('used', true),
-        supabase.from('invite_codes').select(fields).eq('date', today).eq('used', false).order('created_at', { ascending: false }).limit(2),
-        supabase.from('invite_codes').select(fields).eq('date', today).eq('used', false).order('created_at', { ascending: true }).limit(5),
-        supabase.from('invite_codes').select(fields).eq('date', today).eq('used', true).order('used_at', { ascending: false, nullsFirst: false }).order('created_at', { ascending: false }).limit(5)
-    ]);
-
-    throwIfSupabaseError(unusedCountResult, 'Supabase 查询可用数量失败');
-    throwIfSupabaseError(usedCountResult, 'Supabase 查询已用数量失败');
-    throwIfSupabaseError(newestUnusedResult, 'Supabase 查询最新可用邀请码失败');
-    throwIfSupabaseError(oldestUnusedResult, 'Supabase 查询最旧可用邀请码失败');
-    throwIfSupabaseError(usedResult, 'Supabase 查询已用邀请码失败');
-
-    const newestUnused = dedupeCodeRecords(newestUnusedResult.data.map(mapDbRecord));
-    const newestIds = new Set(newestUnused.map(item => item.id));
-    const oldestUnused = dedupeCodeRecords(oldestUnusedResult.data.map(mapDbRecord))
-        .filter(item => !newestIds.has(item.id))
-        .slice(0, 3);
-    const recentUsed = dedupeCodeRecords(usedResult.data.map(mapDbRecord));
-    const unusedCount = unusedCountResult.count || 0;
-    const usedCount = usedCountResult.count || 0;
-
-    return {
-        unused: [...newestUnused, ...oldestUnused],
-        used: recentUsed,
-        counts: {
-            unused: unusedCount,
-            used: usedCount,
-            total: unusedCount + usedCount
-        }
-    };
-}
-
 // 清除缓存（数据变更时调用）
 function invalidateCache() {
     dataCache = null;
     dataCacheTime = 0;
+}
+
+// 加载仪表板数据（本地优先）
+async function loadDashboardData() {
+    await ensureDailyCleanup();
+
+    // 始终从本地加载数据（本地优先）
+    const allCodes = await loadData();
+    return buildDashboardData(allCodes);
 }
 
 async function preloadSupabaseCache(maxRetries = 5, retryDelay = 3000) {
@@ -509,49 +481,60 @@ async function preloadSupabaseCache(maxRetries = 5, retryDelay = 3000) {
     console.error('⚠️ 启动预拉取多次失败，后续将继续使用按需拉取');
 }
 
-// 保存数据
+// 保存数据（优先本地，后台同步 Supabase）
 async function saveData(data) {
     await ensureDailyCleanup();
 
     const today = getToday();
     data = dedupeCodeRecords(data.filter(item => item.date === today));
-    
-    if (supabase) {
-        // 清除今天的数据，然后重新插入
-        const { error: deleteError } = await supabase
-            .from('invite_codes')
-            .delete()
-            .eq('date', today);
 
-        if (deleteError) {
-            throw new Error(`Supabase 删除错误: ${deleteError.message}`);
-        }
-        
-        // 批量插入数据
-        if (data.length > 0) {
-            const insertData = data.map(item => ({
-                code: item.number,
-                date: item.date,
-                used: item.used,
-                used_at: item.usedAt ? new Date(item.usedAt).toISOString() : null,
-                created_at: new Date(item.timestamp).toISOString()
-            }));
-            
-            const { error } = await supabase
-                .from('invite_codes')
-                .insert(insertData);
-            
-            if (error) {
-                throw new Error(`Supabase 插入错误: ${error.message}`);
-            }
-        }
-    } else {
-        // 本地文件存储
-        fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
-    }
-    
+    // 始终先写入本地
+    fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+
     // 清除缓存
     invalidateCache();
+
+    // 如果配置了 Supabase，后台同步
+    if (supabase) {
+        syncToSupabase(data).catch(err => {
+            console.error('⚠️ Supabase 同步失败:', err.message || err);
+        });
+    }
+}
+
+async function syncToSupabase(data) {
+    const today = getToday();
+
+    // 清除今天的数据，然后重新插入
+    const { error: deleteError } = await supabase
+        .from('invite_codes')
+        .delete()
+        .eq('date', today);
+
+    if (deleteError) {
+        throw new Error(`Supabase 删除错误: ${deleteError.message}`);
+    }
+
+    // 批量插入数据
+    if (data.length > 0) {
+        const insertData = data.map(item => ({
+            code: item.number,
+            date: item.date,
+            used: item.used,
+            used_at: item.usedAt ? new Date(item.usedAt).toISOString() : null,
+            created_at: new Date(item.timestamp).toISOString()
+        }));
+
+        const { error } = await supabase
+            .from('invite_codes')
+            .insert(insertData);
+
+        if (error) {
+            throw new Error(`Supabase 插入错误: ${error.message}`);
+        }
+    }
+
+    console.log('✅ Supabase 同步完成');
 }
 
 async function findExistingCodeRecord(code) {
@@ -559,9 +542,16 @@ async function findExistingCodeRecord(code) {
         return null;
     }
 
-    const today = getToday();
+    // 优先从本地查找
+    const allCodes = await loadData();
+    const localMatch = allCodes.find(item => item.number === code);
+    if (localMatch) {
+        return localMatch;
+    }
 
+    // 本地没有，再查 Supabase
     if (supabase) {
+        const today = getToday();
         const { data, error } = await supabase
             .from('invite_codes')
             .select('id, code, date, used, used_at, created_at')
@@ -579,8 +569,7 @@ async function findExistingCodeRecord(code) {
         return data && data.length > 0 ? mapDbRecord(data[0]) : null;
     }
 
-    const allCodes = await loadData();
-    return allCodes.find(item => item.number === code) || null;
+    return null;
 }
 
 async function addCodeRecord(code) {
@@ -599,42 +588,7 @@ async function addCodeRecord(code) {
         used: false
     };
 
-    if (supabase) {
-        const { data, error } = await supabase
-            .from('invite_codes')
-            .insert({
-                code: record.number,
-                date: record.date,
-                used: false,
-                used_at: null,
-                created_at: new Date(record.timestamp).toISOString()
-            })
-            .select('id, code, date, used, used_at, created_at')
-            .single();
-
-        if (error) {
-            if (error.code === '23505') {
-                const duplicate = await findExistingCodeRecord(code);
-                if (duplicate) {
-                    return { ...duplicate, duplicate: true };
-                }
-            }
-
-            throw new Error(`Supabase 上传同步失败: ${error.message}`);
-        }
-
-        invalidateCache();
-
-        return {
-            id: data.id,
-            number: data.code,
-            timestamp: new Date(data.created_at).getTime(),
-            date: data.date,
-            used: data.used,
-            usedAt: data.used_at ? new Date(data.used_at).getTime() : undefined
-        };
-    }
-
+    // 始终先写入本地
     const allCodes = await loadData();
     const maxId = allCodes.length > 0 ? Math.max(...allCodes.map(item => item.id || 0)) : 0;
     const newRecord = {
@@ -644,7 +598,38 @@ async function addCodeRecord(code) {
 
     allCodes.push(newRecord);
     await saveData(allCodes);
+
+    // 如果配置了 Supabase，后台同步
+    if (supabase) {
+        syncSingleCodeToSupabase(newRecord).catch(err => {
+            console.error('⚠️ Supabase 单条同步失败:', err.message || err);
+        });
+    }
+
     return newRecord;
+}
+
+async function syncSingleCodeToSupabase(record) {
+    const { data, error } = await supabase
+        .from('invite_codes')
+        .insert({
+            code: record.number,
+            date: record.date,
+            used: record.used,
+            used_at: record.usedAt ? new Date(record.usedAt).toISOString() : null,
+            created_at: new Date(record.timestamp).toISOString()
+        })
+        .select('id, code, date, used, used_at, created_at')
+        .single();
+
+    if (error) {
+        if (error.code === '23505') {
+            return;
+        }
+        throw new Error(`Supabase 单条插入错误: ${error.message}`);
+    }
+
+    console.log(`✅ 单条邀请码已同步到 Supabase: ${record.number}`);
 }
 
 app.get('/healthz', (req, res) => {
@@ -659,6 +644,9 @@ app.get('/healthz', (req, res) => {
 
 // 首页
 app.get('/', (req, res) => {
+    res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
@@ -682,42 +670,10 @@ app.post('/api/mark_used', async (req, res) => {
     const itemId = req.body.id;
     const today = getToday();
 
-    if (supabase) {
-        if (!isInviteCode(itemNumber) && itemId === undefined) {
-            return res.json({ success: false, message: '未找到该邀请码或已使用' });
-        }
-
-        let query = supabase
-            .from('invite_codes')
-            .update({ used: true, used_at: new Date().toISOString() })
-            .eq('date', today)
-            .eq('used', false)
-            .select('id');
-
-        if (itemId !== undefined) {
-            query = query.eq('id', itemId);
-        } else {
-            query = query.eq('code', itemNumber);
-        }
-
-        const { data, error } = await query.maybeSingle();
-
-        if (error) {
-            return res.json({ success: false, message: error.message });
-        }
-
-        if (!data) {
-            return res.json({ success: false, message: '未找到该邀请码或已使用' });
-        }
-
-        invalidateCache();
-        return res.json({ success: true });
-    }
-
     // 读取所有数据
     let allCodes = await loadData();
     let found = false;
-    
+
     // 查找并标记
     for (let item of allCodes) {
         if (item.date === today && !item.used) {
@@ -729,9 +685,17 @@ app.post('/api/mark_used', async (req, res) => {
             }
         }
     }
-    
+
     if (found) {
         await saveData(allCodes);
+
+        // 如果配置了 Supabase，后台同步
+        if (supabase) {
+            syncToSupabase(allCodes).catch(err => {
+                console.error('⚠️ Supabase 同步失败:', err.message || err);
+            });
+        }
+
         res.json({ success: true });
     } else {
         res.json({ success: false, message: '未找到该邀请码或已使用' });
